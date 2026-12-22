@@ -80,6 +80,19 @@ class AppProcess:
     # allocates a port + launches the process; replaced by the real record on success or
     # popped on failure. Concurrent start_app_backend calls see it and skip duplicate spawn.
     starting: bool = False
+    # True only for the placeholder a stop leaves in the slot while it waits for the exit
+    # of the record it took (``stop_app_backend``): a start that finds it waits for the
+    # stop to settle, so no second backend is spawned beside one that is still shutting
+    # down. Replaced by the old record when the stop is refused, popped when it is confirmed.
+    stopping: bool = False
+    # The verdict of the stop that held the slot with this placeholder, set when it ends:
+    # True when the exit was confirmed, False when the stop was refused and the old record is
+    # back. A start or an enable that waited on the placeholder reads it from the object it saw.
+    stop_confirmed: bool | None = None
+    # True when this backend was spawned while its app held no owner-enable marker, so it
+    # has no gateway origin and its signing key is readable. Set at spawn, whoever writes
+    # the marker later: an enable stops such a backend so the next start reads the marker.
+    started_without_marker: bool = False
     # True when the GATEWAY created this record by starting or adopting the backend,
     # which is what makes the execution ceiling applicable to it. Set by
     # `_start_app_backend_body` alone, so it cannot be influenced by anything the app
@@ -131,7 +144,9 @@ class AppProcess:
             "port": self.port,
             "pid": self.pid,
             "healthy": self.healthy,
-            "running": self.is_running(),
+            # A STOPPING placeholder names no process: it is stopping, not running.
+            "running": self.is_running() and not self.stopping,
+            "stopping": self.stopping,
             "started_at": self.started_at,
             "log_path": self.log_path,
         }
@@ -169,6 +184,38 @@ def _advance_lifecycle_locked(app_name: str, transition: str) -> tuple[int, str]
 _lock = threading.Lock()
 
 
+#: What the last ``stop_app_backend`` call made on THIS thread did to the app's lifecycle:
+#: ``(generation before, generation it produced)``, written under ``_lock`` in the same
+#: step as the advance. A caller that must start only if no other stop followed its own
+#: reads it right after its call; another thread's stop writes its own slot.
+#: ``.value`` is ``(generation before, generation produced)``, unset on a thread that
+#: has not stopped anything.
+_stop_transition: Any = threading.local()
+
+
+def _await_stop_settled(app_name: str, timeout: float = 30.0) -> bool | None:
+    """Block until the STOPPING placeholder holding ``app_name``'s slot is gone; its verdict.
+
+    A stop that is waiting for its backend to exit holds the slot (``stop_app_backend``).
+    Returns True when the exit was confirmed (or nothing was stopping), False when that
+    stop was refused (its old record is back and must not be started over), and None when
+    it is still undecided after *timeout*. The verdict is the one of the stop whose
+    placeholder was seen, not a guess from what is in the slot afterwards.
+    """
+    deadline = time.monotonic() + timeout
+    with _lock:
+        held = _processes.get(app_name)
+        if held is None or not held.stopping:
+            return True
+    while True:
+        with _lock:
+            if _processes.get(app_name) is not held:
+                return held.stop_confirmed is not False
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.1)
+
+
 def _await_inflight_spawn(app_name: str, timeout: float = 20.0) -> AppProcess | None:
     """Block until the concurrently-running spawn for ``app_name`` resolves — i.e. the
     STARTING placeholder is replaced by a real AppProcess (success) or cleared (failure).
@@ -180,7 +227,7 @@ def _await_inflight_spawn(app_name: str, timeout: float = 20.0) -> AppProcess | 
             cur = _processes.get(app_name)
             if cur is None:
                 return None  # the in-flight spawn failed and cleared the placeholder
-            if not getattr(cur, "starting", False):
+            if not getattr(cur, "starting", False) and not getattr(cur, "stopping", False):
                 return cur  # resolved to a real process
         time.sleep(0.1)
     # Timed out waiting. If the spawn resolved to a real process right at the deadline,
@@ -215,6 +262,8 @@ def _await_inflight_spawn(app_name: str, timeout: float = 20.0) -> AppProcess | 
         cur = _processes.get(app_name)
         if cur is None:
             return None
+        if getattr(cur, "stopping", False):
+            return None  # a stop's placeholder is not a backend: nothing is running to report
         if not getattr(cur, "starting", False):
             return cur  # resolved to a real process at the deadline
         if not owner_gone:

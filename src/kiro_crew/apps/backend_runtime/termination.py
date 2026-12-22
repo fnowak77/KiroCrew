@@ -25,13 +25,16 @@ from kiro_crew.apps.backend_runtime.pidfile import (
 from kiro_crew.apps.backend_runtime.ports import _allocated_ports
 from kiro_crew.apps.backend_runtime.probe import _health_probe
 from kiro_crew.apps.backend_runtime.tracking import (
+    _LIFECYCLE_START,
     _LIFECYCLE_STOP,
     AppProcess,
     _advance_lifecycle_locked,
     _health_reconcile_lock,
+    _lifecycle_generation,
     _lock,
     _processes,
     _restart_attempts,
+    _stop_transition,
 )
 from kiro_crew.sel import sel
 from kiro_crew.session_pid import group_vouching_available, signal_orphaned_spawn_group
@@ -372,20 +375,70 @@ def stop_app_backend(
         with _lock:
             if _expected is not None and _processes.get(app_name) is not _expected:
                 return False
-            _advance_lifecycle_locked(app_name, _LIFECYCLE_STOP)
-            ap = _processes.pop(app_name, None)
+            ap = _processes.get(app_name)
+            previous = _lifecycle_generation.get(app_name, (0, _LIFECYCLE_START))
+            if ap is not None and ap.stopping:
+                # Another stop owns the slot until its exit is confirmed and signals once.
+                # This one still moves the lifecycle to STOP, so a start bound to the
+                # generation before it (a restart that is waiting on that stop) is cancelled.
+                _stop_transition.value = (
+                    previous,
+                    _advance_lifecycle_locked(app_name, _LIFECYCLE_STOP),
+                )
+                return False
+            _stop_transition.value = (
+                previous,
+                _advance_lifecycle_locked(app_name, _LIFECYCLE_STOP),
+            )
+            # The slot is not left empty while the exit is awaited: a STOPPING placeholder
+            # keeps it, so a start or an enable that looks now waits for the result instead
+            # of seeing "nothing running" and spawning a second backend beside this one.
+            placeholder: AppProcess | None = None
+            if ap is not None:
+                held: AppProcess = _facade()._stopping_reservation(app_name, ap.port)
+                _processes[app_name] = placeholder = held
             _allocated_ports.pop(app_name, None)
             _restart_attempts.pop(app_name, None)
-        # Keep cleanup inside the lifecycle transition's serialization. A later explicit
-        # start cannot record its successor between the pop and this identity check.
-        if ap is not None and ap.proc is not None:
-            _forget_app_pid_if(app_name, ap.pid, ap.pid_start_time)
-        else:
-            _forget_app_pid(app_name)
+        if ap is None:
+            _forget_app_pid(app_name)  # nothing tracked: a stale row has no process to name
 
     if not ap:
         return False
+    try:
+        return _stop_tracked_backend(app_name, ap, _retry_if_serving)
+    finally:
+        # Confirmed exit: the placeholder goes and the pidfile row with it. A refused stop
+        # put the old record back in its place (``_restore_refused``): that record stays
+        # and so does its row, which a restart's stale-process sweep needs to find the
+        # survivor. Done inside the lifecycle transition's serialization, as the pop was: a
+        # later explicit start cannot record its successor between the pop and this
+        # identity-bound removal.
+        with _health_reconcile_lock:
+            with _lock:
+                if _processes.get(app_name) is placeholder:
+                    _processes.pop(app_name, None)
+                restored = _processes.get(app_name) is ap
+                if placeholder is not None:
+                    placeholder.stop_confirmed = not restored  # what a waiting start reads
+            if not restored:
+                if ap.proc is not None:
+                    _forget_app_pid_if(app_name, ap.pid, ap.pid_start_time)
+                else:
+                    _forget_app_pid(app_name)
 
+
+def _restore_refused(app_name: str, ap: AppProcess) -> None:
+    """A refused stop: the old record takes its slot back from the STOPPING placeholder."""
+    with _lock:
+        current = _processes.get(app_name)
+        if current is None or current.stopping:
+            _processes[app_name] = ap
+        if ap.port:
+            _allocated_ports.setdefault(app_name, ap.port)
+
+
+def _stop_tracked_backend(app_name: str, ap: AppProcess, _retry_if_serving: str | None) -> bool:
+    """The signalling, waiting and verdict of ``stop_app_backend`` for the record it took."""
     if ap.proc and ap.proc.poll() is None:
         try:
             sel().log_api_access(
@@ -473,10 +526,7 @@ def stop_app_backend(
                             app_name,
                             exc,
                         )
-                    with _lock:
-                        _processes.setdefault(app_name, ap)
-                        if ap.port:
-                            _allocated_ports.setdefault(app_name, ap.port)
+                    _restore_refused(app_name, ap)
                     return False
                 if gone is False:
                     logger.warning(
@@ -498,10 +548,7 @@ def stop_app_backend(
                     # A live root is a positive survivor, which a withdrawn ceiling
                     # refuses on, as the exited-root branch below does. Only that caller
                     # gets its record back: an ordinary stop's pop ends the health watch.
-                    with _lock:
-                        _processes.setdefault(app_name, ap)
-                        if ap.port:
-                            _allocated_ports.setdefault(app_name, ap.port)
+                    _restore_refused(app_name, ap)
                 elif ap.log_fh:
                     try:
                         ap.log_fh.close()
@@ -557,10 +604,7 @@ def stop_app_backend(
                     app_name,
                     exc,
                 )
-            with _lock:
-                _processes.setdefault(app_name, ap)
-                if ap.port:
-                    _allocated_ports.setdefault(app_name, ap.port)
+            _restore_refused(app_name, ap)
             return False
     elif ap.proc is not None:
         # The tracked ROOT has already exited, but the record is only now being
@@ -605,10 +649,7 @@ def stop_app_backend(
                         app_name,
                         exc,
                     )
-                with _lock:
-                    _processes.setdefault(app_name, ap)
-                    if ap.port:
-                        _allocated_ports.setdefault(app_name, ap.port)
+                _restore_refused(app_name, ap)
                 return False
             if gone is False:
                 logger.warning(
@@ -637,10 +678,7 @@ def stop_app_backend(
             except Exception as exc:
                 logger.debug("SEL audit failed for rejected_no_pids %s: %s", app_name, exc)
             # Restore tracking so a retry is possible after re-adoption
-            with _lock:
-                _processes.setdefault(app_name, ap)
-                if ap.port:
-                    _allocated_ports.setdefault(app_name, ap.port)
+            _restore_refused(app_name, ap)
             return False
         try:
             # PID-reuse guard: signal a recorded PID only when its live
@@ -756,10 +794,7 @@ def stop_app_backend(
                 exc,
             )
             # Restore tracking so a retry is possible
-            with _lock:
-                _processes.setdefault(app_name, ap)
-                if ap.port:
-                    _allocated_ports.setdefault(app_name, ap.port)
+            _restore_refused(app_name, ap)
             return False
         if _retry_if_serving is not None and _health_probe(ap.port, _retry_if_serving).healthy:
             # AMBIGUOUS observation, resolved by the caller who cares.
@@ -797,10 +832,7 @@ def stop_app_backend(
                     app_name,
                     exc,
                 )
-            with _lock:
-                _processes.setdefault(app_name, ap)
-                if ap.port:
-                    _allocated_ports.setdefault(app_name, ap.port)
+            _restore_refused(app_name, ap)
             return False
 
     if ap.proc:
