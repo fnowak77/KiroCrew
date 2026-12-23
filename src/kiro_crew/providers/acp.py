@@ -486,6 +486,20 @@ class AcpProvider(LLMProvider):
         value = read(with_fix=with_fix) if callable(read) else ""
         return value if isinstance(value, str) else ""
 
+    def hidden_aws_profile_notice(self) -> str:
+        """The client's read-back profile, worded (see ``LLMProvider.hidden_aws_profile_notice``).
+
+        Only a raw ``AcpClient`` keeps a read-back; any other client shape reads as ``""``.
+        """
+        read = getattr(self._client, "_harness_read_back", None)
+        profile = getattr(read(), "bedrock_profile", "") if callable(read) else ""
+        backend = getattr(self._client, "backend", "")
+        if not isinstance(profile, str) or not isinstance(backend, str):
+            return ""
+        model = self._effort_model
+        model = model if isinstance(model, str) and model != DEFAULT_MODEL else ""
+        return host_auth.hidden_aws_profile_notice(backend, profile, model)
+
     @property
     def served_model(self) -> str:
         """Model id the live session resolved (public — see LLMProvider).

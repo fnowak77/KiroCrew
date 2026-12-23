@@ -374,7 +374,10 @@ Windows a live Codex plan still keeps `~/.aws/config` readable to it) and it run
 `AcpClient`, so its message comes from the shared ACP error formatter instead: when
 the AWS SDK found no credential (`host_auth.reports_hidden_aws_profile`), or Bedrock
 refused one, `host_auth.bedrock_auth_remedy` names the mask and the Bedrock API key
-that OpenCode can read from its own `auth.json`. It also declares,
+that OpenCode can read from its own `auth.json`. Before the first prompt, a new
+OpenCode chat whose resolved config names a Bedrock `profile` (or whose spawn carries
+`AWS_PROFILE`) gets the same text as a warning row (`HarnessReadBack.bedrock_profile`,
+`host_auth.hidden_aws_profile_notice`). It also declares,
 structurally, whether it offers an in-product sign-in: `AgentInteractiveLogin` is
 a `runtime_checkable` protocol tested with `isinstance`, never a boolean, so a
 harness that has no flow is a shape the type system can see rather than one that
