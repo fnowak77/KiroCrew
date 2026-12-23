@@ -40,7 +40,7 @@ from kiro_crew.platform_compat import (
     reexec_python_module,
 )
 from kiro_crew.pre_exec_stops import drain_queued_writes, run_pre_exec_stops
-from kiro_crew.restart_admission import REASON_PAUSE_HELD
+from kiro_crew.restart_admission import REASON_PAUSE_HELD, with_cron_claims
 from kiro_crew.restart_session_close import close_sessions_for_restart, stop_subagents_for_restart
 from kiro_crew.safety_override import flush_breadcrumb_writes
 from kiro_crew.security import (  # noqa: F401 - pinned by test_updates_handlers_facade.py
@@ -452,6 +452,34 @@ def _quiescence_of(state: DashboardState, *, quiet_window_secs: float) -> Any:
         return None
 
 
+def _cron_claims_now(state: DashboardState) -> int:
+    """Claimed cron runs the census cannot see (``restart_admission.gate_cron_claims``).
+
+    0 where no orchestrator is wired; a read that fails counts as one run.
+    """
+    read = getattr(state, "_restart_cron_claims", None)
+    if not callable(read):
+        return 0
+    try:
+        return max(0, int(read()))
+    except Exception:
+        logger.warning("Cron claim count failed", exc_info=True)
+        return 1
+
+
+def _restart_census(state: DashboardState, *, quiet_window_secs: float) -> Any:
+    """:func:`_quiescence_of` for a restart gate: claimed cron runs count as background work.
+
+    A claimed run that is not a running script (one waiting out its jitter
+    included) is in no census count, and the restart's cron stop cancels it
+    with nothing to rerun it.
+    """
+    census = _quiescence_of(state, quiet_window_secs=quiet_window_secs)
+    if census is None:
+        return None
+    return with_cron_claims(census, _cron_claims_now(state))
+
+
 async def _read_update_request(
     request: web.Request,
 ) -> tuple[str, str, float | None] | web.Response:
@@ -715,7 +743,7 @@ async def api_update_simulate(request: web.Request) -> web.Response:
 
 def _busy_census(state: DashboardState) -> Any:
     """The census when a restart now would cut running work, else ``None``."""
-    census = _quiescence_of(state, quiet_window_secs=0.0)
+    census = _restart_census(state, quiet_window_secs=0.0)
     if census is not None and isinstance(census.busy, int) and census.busy > 0:
         return census
     return None
