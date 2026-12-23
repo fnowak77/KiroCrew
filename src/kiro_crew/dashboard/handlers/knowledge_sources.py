@@ -29,7 +29,12 @@ from kiro_crew.dashboard.handlers._shared import (
     require_owner_for_dashboard_caller,
     string_field_error,
 )
-from kiro_crew.dashboard.handlers.files import _PathProbeBusy, _probe_busy_response, _run_path_probe
+from kiro_crew.dashboard.handlers.files import (
+    _path_probe_stall_key,
+    _PathProbeBusy,
+    _probe_busy_response,
+    _run_path_probe,
+)
 from kiro_crew.dashboard.handlers.knowledge_access import (
     _audited_write,
     _sel_log,
@@ -63,7 +68,7 @@ from kiro_crew.knowledge.folder_watcher import (
 from kiro_crew.knowledge.ingestion import _redact
 from kiro_crew.knowledge.kiroignore import MAX_RULES
 from kiro_crew.knowledge.readers import FileReader
-from kiro_crew.knowledge.spend import source_spend
+from kiro_crew.knowledge.spend import source_progress
 from kiro_crew.knowledge.store import AUTO_REGISTRATION_RETIRED_PROP
 from kiro_crew.knowledge.url_fetch import url_fetch_refusal
 from kiro_crew.security import is_sensitive_path
@@ -329,6 +334,60 @@ def _mark_bedrock_searchable(sources: list[dict]) -> None:
             source["searchable_reason"] = "unknown"
 
 
+#: How long the Sources list waits for its cost estimates before it answers
+#: without the ones still running. Healthy folders stat in milliseconds.
+_SPEND_ESTIMATE_WAIT_SECS = 5.0
+
+
+async def _wait_for_estimates(tasks: list[asyncio.Task[None]]) -> None:
+    """Wait for *tasks* until they finish or the estimate deadline passes."""
+    await asyncio.wait(tasks, timeout=_SPEND_ESTIMATE_WAIT_SECS)
+
+
+async def _spend_estimates(
+    owed: dict[str, tuple[list[tuple[str, float]], int]],
+    uris: dict[str, str],
+) -> dict[str, int | None]:
+    """The requests-left estimate per source in *owed*, or None where it could not run.
+
+    The size stat per outstanding file touches the source's folder, which can sit on
+    a mount that never answers. On the shared default executor each list read would
+    park one of its workers there. Here each estimate runs on the bounded path-probe
+    pool, keyed to the folder, which refuses once probes on that mount are stuck.
+    Sources that share a stall key run one at a time, so one read takes at most one
+    worker per mount, and the wait is bounded: the list answers with None for an
+    estimate refused or still running at the deadline. A probe still running keeps
+    its worker and stays counted toward the stuck prefix.
+    """
+    results: dict[str, int | None] = {}
+
+    async def in_turn(members: list[tuple[str, tuple[list[tuple[str, float]], int]]]) -> None:
+        for sid, (paths, headroom) in members:
+            try:
+                cost = await _run_path_probe(
+                    partial(estimate_scan_cost, paths, max_files=headroom),
+                    stall_path=uris.get(sid, ""),
+                )
+            except (_PathProbeBusy, TimeoutError):
+                results[sid] = None
+            else:
+                results[sid] = cost["llm_calls"]
+
+    groups: dict[str, list[tuple[str, tuple[list[tuple[str, float]], int]]]] = {}
+    for sid, args in owed.items():
+        key = _path_probe_stall_key((uris.get(sid, ""),)) or f"source:{sid}"
+        groups.setdefault(key, []).append((sid, args))
+    tasks = [asyncio.ensure_future(in_turn(members)) for members in groups.values()]
+    if tasks:
+        await _wait_for_estimates(tasks)
+    for task in tasks:
+        if task.done():
+            task.result()
+        else:
+            task.cancel()
+    return {sid: results.get(sid) for sid in owed}
+
+
 async def list_sources(request: web.Request) -> web.Response:
     """GET /api/knowledge/sources.
 
@@ -352,10 +411,14 @@ async def list_sources(request: web.Request) -> web.Response:
     scope = await caller_scope(request)
     hidden = await asyncio.to_thread(lambda: scope.source_ids(store.db))
     sources = [dict(r) for r in rows if r["id"] not in hidden]
-    # Aggregate scans plus a size stat per outstanding file, and the dashboard polls
-    # this list while a source is syncing -- offloaded so a large folder cannot stall
-    # chat and heartbeat processing on the event loop.
-    spend = await asyncio.to_thread(source_spend, store, sources)
+    # Aggregate scans, and the dashboard polls this list while a source is syncing
+    # -- offloaded so a large folder cannot stall chat and heartbeat processing on
+    # the event loop.
+    counters, owed = await asyncio.to_thread(source_progress, store, sources)
+    spend: dict[str, dict[str, int | None]] = {sid: dict(c) for sid, c in counters.items()}
+    uris = {s["id"]: str(s.get("uri") or "") for s in sources}
+    for sid, estimate in (await _spend_estimates(owed, uris)).items():
+        spend[sid]["estimated_llm_calls_remaining"] = estimate
     # Reads the consent store from disk, so off the loop like the spend scan.
     await asyncio.to_thread(_mark_bedrock_searchable, sources)
     bots = await asyncio.to_thread(audience_bot_names)

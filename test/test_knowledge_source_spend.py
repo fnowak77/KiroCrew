@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -18,7 +21,11 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from kiro_crew import executors
+from kiro_crew.dashboard.handlers import files as file_handlers
+from kiro_crew.dashboard.handlers import knowledge_sources
 from kiro_crew.dashboard.handlers.knowledge import list_sources
+from kiro_crew.knowledge import spend as spend_module
 from kiro_crew.knowledge.folder_watcher import DEFAULT_MAX_FILES, FolderWatcher
 from kiro_crew.knowledge.spend import source_spend
 from kiro_crew.knowledge.store import KnowledgeStore
@@ -302,10 +309,10 @@ class TestListSourcesReportsAFolderScanInFlight:
         def finish_scan_during_spend_read(store, sources):
             # The spend reader runs off-loop; release the scan lock on its owning loop.
             loop.call_soon_threadsafe(lock.release)
-            return source_spend(store, sources)
+            return spend_module.source_progress(store, sources)
 
         monkeypatch.setattr(
-            "kiro_crew.dashboard.handlers.knowledge_sources.source_spend",
+            "kiro_crew.dashboard.handlers.knowledge_sources.source_progress",
             finish_scan_during_spend_read,
         )
         await lock.acquire()
@@ -330,3 +337,145 @@ class TestListSourcesReportsAFolderScanInFlight:
             data = await (await client.get("/api/knowledge/sources")).json()
 
         assert [r["scanning"] for r in data] == [False]
+
+
+class TestListSourcesStatsOffTheSharedExecutor:
+    """The size stat per outstanding file touches the source's folder,
+    which can sit on a mount that never answers. On the loop's shared default
+    executor each list read would park one of its workers there, until unrelated
+    offloaded work and DNS lookups queue behind them. The stats go to the
+    bounded path-probe pool instead, keyed to the folder, and the list answers
+    with no estimate once probes on that mount are stuck."""
+
+    def _app(self, store):
+        app = web.Application()
+        state = MagicMock()
+        state.knowledge_store = store
+        app["state"] = state
+        app.router.add_get("/api/knowledge/sources", list_sources)
+        return app
+
+    @staticmethod
+    def _pending_folder(store, folder) -> str:
+        folder.mkdir(parents=True)
+        sid = store.add_source(name="nas", source_type="local_folder",
+                               uri=str(folder), properties={})
+        for name in ("a.md", "b.md", "c.md"):
+            (folder / name).write_text("word " * 2000)
+            _file_state(store, sid, str(folder / name), "pending")
+        return sid
+
+    @pytest.mark.asyncio
+    async def test_the_size_stats_run_on_the_path_probe_pool(self, store, tmp_path, monkeypatch):
+        folder = tmp_path / "nas"
+        self._pending_folder(store, folder)
+        real_getsize = os.path.getsize
+        threads: list[str] = []
+
+        def recording_getsize(path):
+            if str(path).startswith(str(folder)):
+                threads.append(threading.current_thread().name)
+            return real_getsize(path)
+
+        monkeypatch.setattr(os.path, "getsize", recording_getsize)
+        async with TestClient(TestServer(self._app(store))) as client:
+            resp = await client.get("/api/knowledge/sources")
+            assert resp.status == 200
+            data = await resp.json()
+
+        assert data[0]["spend"]["estimated_llm_calls_remaining"] > 0
+        assert len(threads) == 3
+        assert all(name.startswith("mc-pathprobe") for name in threads), threads
+
+    @pytest.fixture()
+    def dead_mount(self, store, tmp_path, monkeypatch):
+        """A folder source whose size stats block until the test ends, on a
+        three-worker probe pool where every running probe counts as stuck.
+
+        The list's estimate deadline is replaced by a wait that ends once a stat
+        is parked on the mount, or, with ``wait_until_done``, once every estimate
+        has returned, so no assertion depends on how fast a worker starts."""
+        folder = tmp_path / "mnt" / "nas"
+        sid = self._pending_folder(store, folder)
+        pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="mc-pathprobe-test")
+        monkeypatch.setattr(file_handlers, "_PATH_PROBE_STALL_SECS", 0.0)
+        monkeypatch.setattr(executors, "path_probe_executor", lambda: pool)
+        real_getsize = os.path.getsize
+        release = threading.Event()
+        entered = threading.Semaphore(0)
+        stats: list[str] = []
+        mode = SimpleNamespace(wait_until_done=False)
+
+        def dead_mount_getsize(path):
+            if str(path).startswith(str(tmp_path / "mnt")):
+                stats.append(str(path))
+                entered.release()
+                release.wait()  # the finally below always sets it
+            return real_getsize(path)
+
+        async def wait_until_parked(tasks):
+            if mode.wait_until_done:
+                await asyncio.wait(tasks)
+            else:
+                assert await asyncio.to_thread(entered.acquire, True, 10)
+
+        monkeypatch.setattr(os.path, "getsize", dead_mount_getsize)
+        monkeypatch.setattr(knowledge_sources, "_wait_for_estimates", wait_until_parked)
+        try:
+            yield SimpleNamespace(sid=sid, folder=folder, stats=stats, mode=mode,
+                                  release=release, pool=pool)
+        finally:
+            release.set()
+            pool.shutdown(wait=True)
+
+    @pytest.mark.asyncio
+    async def test_a_read_on_a_dead_mount_answers_without_its_estimate(self, store, dead_mount):
+        async with TestClient(TestServer(self._app(store))) as client:
+            resp = await asyncio.wait_for(client.get("/api/knowledge/sources"), 10)
+            assert resp.status == 200
+            data = await resp.json()
+
+        spend = data[0]["spend"]
+        assert data[0]["id"] == dead_mount.sid
+        assert spend["files_pending"] == 3
+        assert spend["estimated_llm_calls_remaining"] is None
+        # The stat did start: it is parked on the mount, not skipped.
+        assert len(dead_mount.stats) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_stuck_mount_is_refused_before_it_takes_a_worker(self, store, dead_mount):
+        key = file_handlers._path_probe_stall_key((str(dead_mount.folder),))
+        async with TestClient(TestServer(self._app(store))) as client:
+            # Two reads each park one stat on the dead mount, as abandoned page
+            # loads do; that makes the folder's prefix count as stuck.
+            for _ in range(2):
+                resp = await asyncio.wait_for(client.get("/api/knowledge/sources"), 10)
+                assert resp.status == 200
+            assert file_handlers._path_probe_prefix_wedged(key)
+            dead_mount.mode.wait_until_done = True
+            resp = await asyncio.wait_for(client.get("/api/knowledge/sources"), 10)
+            assert resp.status == 200
+            data = await resp.json()
+
+        assert data[0]["spend"]["estimated_llm_calls_remaining"] is None
+        dead_mount.release.set()
+        dead_mount.pool.shutdown(wait=True)
+        # Two probes of three files each ran; the third read's probe never did.
+        assert len(dead_mount.stats) == 6
+
+    @pytest.mark.asyncio
+    async def test_one_read_takes_one_worker_per_mount(self, store, tmp_path, dead_mount):
+        other = tmp_path / "mnt" / "nas2"
+        assert (file_handlers._path_probe_stall_key((str(other),))
+                == file_handlers._path_probe_stall_key((str(dead_mount.folder),)))
+        self._pending_folder(store, other)
+        async with TestClient(TestServer(self._app(store))) as client:
+            resp = await asyncio.wait_for(client.get("/api/knowledge/sources"), 10)
+            assert resp.status == 200
+            data = await resp.json()
+
+        assert [row["spend"]["estimated_llm_calls_remaining"] for row in data] == [None, None]
+        dead_mount.release.set()
+        dead_mount.pool.shutdown(wait=True)
+        # The two sources share the mount, so the second never got a worker.
+        assert len(dead_mount.stats) == 3
