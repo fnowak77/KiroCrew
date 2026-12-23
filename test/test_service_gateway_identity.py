@@ -228,3 +228,53 @@ def test_no_trusted_launchctl_is_unknown_and_runs_nothing(monkeypatch, tmp_path)
 def test_a_platform_without_a_service_manager_is_unknown(monkeypatch):
     monkeypatch.setattr(common, "current_platform", lambda: common.Platform.UNSUPPORTED)
     assert gateway_identity.service_identity() == "unknown"
+
+
+class TestServiceMainPids:
+    """The strict reader ``kirocrew stop`` / ``restart`` use (#57356): a skipped scope is ``None``."""
+
+    def test_running_units_in_both_scopes(self, monkeypatch):
+        _systemd(monkeypatch, {False: _shown("999"), True: _shown("4242")})
+        assert gateway_identity.service_main_pids() == [999, 4242]
+
+    def test_no_unit_running_is_empty(self, monkeypatch):
+        _systemd(monkeypatch, {False: _shown("0"), True: _shown("0", load="not-found")})
+        assert gateway_identity.service_main_pids() == []
+
+    def test_an_unreachable_user_scope_is_none(self, monkeypatch):
+        _systemd(monkeypatch, {False: _shown("0")}, user_reachable=False)
+        assert gateway_identity.service_main_pids() is None
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            subprocess.TimeoutExpired(["systemctl"], 3.0),
+            OSError("gone"),
+            gateway_restart._Inconclusive("no systemctl"),
+        ],
+    )
+    def test_a_scope_that_did_not_answer_is_none(self, monkeypatch, failure):
+        _systemd(monkeypatch, {False: _shown("999"), True: failure})
+        assert gateway_identity.service_main_pids() is None
+
+    def test_a_launchd_agent(self, monkeypatch, tmp_path):
+        _launchd(monkeypatch, {"gui": _printed("999"), "user": _printed(None, 113)}, tmp_path)
+        assert gateway_identity.service_main_pids() == [999]
+
+    def test_a_launchd_print_that_fails_is_none(self, monkeypatch, tmp_path):
+        _launchd(monkeypatch, {"gui": _printed(None, 5)}, tmp_path)
+        assert gateway_identity.service_main_pids() is None
+
+    def test_no_trusted_launchctl_is_none(self, monkeypatch, tmp_path):
+        _launchd(monkeypatch, {"gui": _printed("999")}, tmp_path)
+        monkeypatch.setattr(gateway_identity.platform_compat, "trusted_system_bin", lambda n: None)
+        assert gateway_identity.service_main_pids() is None
+
+    def test_no_launchd_agent_installed_is_empty(self, monkeypatch, tmp_path):
+        _launchd(monkeypatch, {}, tmp_path)
+        monkeypatch.setattr(macos, "PLIST_PATH", tmp_path / "absent.plist")
+        assert gateway_identity.service_main_pids() == []
+
+    def test_a_platform_without_a_service_manager_is_empty(self, monkeypatch):
+        monkeypatch.setattr(common, "current_platform", lambda: common.Platform.UNSUPPORTED)
+        assert gateway_identity.service_main_pids() == []
