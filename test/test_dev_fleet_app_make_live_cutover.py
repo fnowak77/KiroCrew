@@ -26,6 +26,7 @@ from dev_fleet_cutover_helpers import (
     simulate_live_platform,
 )
 
+from kiro_crew import platform_compat
 from kiro_crew.gateway_cutover import host_tools
 from kiro_crew.testing.wait import await_until
 
@@ -201,7 +202,7 @@ async def test_restart_gateway_darwin_requests_graceful_stop(monkeypatch):
     async def fake_run_cmd(cmd, **kw):
         calls.append(cmd)
         if cmd[:2] == ["launchctl", "print"]:
-            return (0, "  state = running\n  pid = 4242\n", "")
+            return (0, f"  state = running\n  pid = {os.getpid()}\n", "")
         return (0, "", "")
 
     monkeypatch.setattr(host_tools, "run_tool", fake_run_cmd)
@@ -209,7 +210,7 @@ async def test_restart_gateway_darwin_requests_graceful_stop(monkeypatch):
     assert await svc.active()
     # The PID stands in for systemd's monotonic start stamp: it changes on every
     # respawn, which is the edge the frontend handshake waits for.
-    assert await cutover_mod._gateway_start_id() == "4242"
+    assert await cutover_mod._gateway_start_id() == str(os.getpid())
     ok, err = await svc.restart_detached()
     assert ok, err
     # Addressed via the backend's own domain helper rather than a second copy of
@@ -1117,9 +1118,114 @@ async def test_loaded_and_active_user_unit_is_drivable(monkeypatch):
     backend = MagicMock()
     backend.status = AsyncMock(return_value="ok")
     backend.active = AsyncMock(return_value=True)
+    backend.main_pid = AsyncMock(return_value=os.getpid())
     monkeypatch.setattr(cutover_mod, "_gateway_backend", lambda: backend)
 
     assert await cutover_mod._live_user_unit_status() == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [
+        "agent_not_indirected",
+        "agent_restart_contract_outdated",
+        "live_program_missing",
+        "no_user_unit",  # its file was removed while it runs
+    ],
+)
+async def test_a_running_service_is_asked_whose_it_is_whatever_its_status(monkeypatch, status):
+    """Its manual restart would bounce the gateway it runs, so only that one gets the
+    remedy. A stopped service runs no gateway and keeps its remedy."""
+    backend = MagicMock(status=AsyncMock(return_value=status))
+    monkeypatch.setattr(cutover_mod, "_gateway_backend", lambda: backend)
+    seen = []
+    for active, pid in ((True, os.getpid() + 1), (True, os.getpid()), (False, None)):
+        backend.active = AsyncMock(return_value=active)
+        backend.main_pid = AsyncMock(return_value=pid)
+        seen.append(await cutover_mod._live_user_unit_status())
+    assert seen == ["not_live_gateway", status, status]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("main", "parent_image", "ours"),
+    [
+        (os.getpid(), "/usr/bin/python3", True),
+        (90, "/opt/toolbox/toolbox-exec", True),
+        (90, "/usr/bin/python3", False),
+        (80, "/opt/toolbox/toolbox-exec", False),
+        (None, "/opt/toolbox/toolbox-exec", False),
+    ],
+    ids=["itself", "its-launcher", "a-gateway-between", "another-process", "unknown"],
+)
+async def test_the_service_runs_its_main_process_or_the_child_of_its_launcher(
+    monkeypatch, main, parent_image, ours
+):
+    """This process's parent is pid 91, whose parent is the launcher, pid 90. A Python
+    process between is the gateway the launcher runs, which started this one."""
+    images = {91: parent_image, 90: "/opt/toolbox/toolbox-exec"}
+    monkeypatch.setattr(os, "getppid", lambda: 91)
+    monkeypatch.setattr(platform_compat, "get_ppid", {91: 90, 90: 1}.get)
+    monkeypatch.setattr(platform_compat, "process_executable_path", images.get)
+    svc = MagicMock(main_pid=AsyncMock(return_value=main))
+    assert await cutover_mod._service_runs_this_process(svc) is ours
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+async def test_make_live_on_a_second_gateway_leaves_the_live_service_alone(
+    monkeypatch, tmp_path, platform, dry_run
+):
+    """A gateway started beside the live one with its own data home (Dev Mode)
+    resolves the live unit or agent, which runs another process: the cutover is
+    refused, no pointer or service definition is written and nothing restarts."""
+    wt = _mk_make_live_wt(tmp_path, venv=True, dist=True)
+    ptr_dir = tmp_path / "ptr"
+    real_status = cutover_mod._live_user_unit_status
+    _stub_make_live(monkeypatch, wt, platform=platform, pointer_dir=ptr_dir)
+    monkeypatch.setattr(cutover_mod, "_live_user_unit_status", real_status)
+    launcher = tmp_path / "live-gateway"
+    launcher.write_text("#!/bin/sh\n")
+    plist = tmp_path / "agent.plist"
+    plist.write_text(f"<string>{launcher}</string>")
+    launchd = cutover_mod.gateway_service.LaunchdBackend
+    monkeypatch.setattr(launchd, "plist_path", staticmethod(lambda: plist))
+    monkeypatch.setattr(launchd, "live_program", staticmethod(lambda: launcher))
+    other = 2**22 + 1  # above Linux's largest pid, so never this process
+    calls: list = []
+
+    async def fake_run_cmd(cmd, **kw):
+        calls.append(cmd)
+        return (0, f"  pid = {other}\n" if cmd[0] == "launchctl" else f"{other}\n", "")
+
+    monkeypatch.setattr(host_tools, "run_tool", fake_run_cmd)
+    res = await cutover_mod.make_live(str(wt), dry_run=dry_run)
+
+    assert (res["ok"], res["code"]) == (False, "not_live_gateway"), res
+    assert "second gateway" in res["error"]
+    assert not (ptr_dir / "live_target.json").exists()
+    assert not cutover_mod._dropin_path().exists()
+    assert launcher.read_text() == "#!/bin/sh\n"
+    reads = {"cat", "is-active", "show", "print"}
+    assert calls and all(reads.intersection(cmd) for cmd in calls), calls
+    assert cutover_mod._MAKE_LIVE_COMMITTED is False
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_a_second_gateway_can_still_cancel_its_own_stage(monkeypatch, tmp_path):
+    """The cancel writes only this gateway's pointer, so the refusal does not cover it."""
+    running, _other, ptr = _stage_a_cutover(monkeypatch, tmp_path)
+    status = AsyncMock(return_value="not_live_gateway")
+    monkeypatch.setattr(cutover_mod, "_live_user_unit_status", status)
+
+    res = await cutover_mod.make_live(str(running))
+
+    assert (res["ok"], res.get("cancelled")) == (True, True), res
+    assert json.loads(ptr.read_text())["checkout"] == str(running)
 
 
 def test_running_checkout_resolves_this_checkout():
