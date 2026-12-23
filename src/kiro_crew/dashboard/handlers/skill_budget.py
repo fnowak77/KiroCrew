@@ -26,6 +26,7 @@ from typing import Any
 from aiohttp import web
 
 from kiro_crew.config.loader import config_dir
+from kiro_crew.constants import APP_SKILL_COPY_MARKER
 from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.executors import discovery_executor
 from kiro_crew.security import redact_credentials, redact_exfiltration_urls
@@ -105,6 +106,9 @@ def _origin(
         row["fingerprint"] = fingerprint
     if skills_loader._is_user_authored(row):
         return "user"
+    # An app's skill copied where the data home holds no links resolves to itself.
+    if (skill_file.parent / APP_SKILL_COPY_MARKER).is_file():
+        return "app"
     if apps_root is None:
         apps_root = _apps_root()
         if apps_root is None:

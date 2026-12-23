@@ -12,6 +12,11 @@ from typing import TYPE_CHECKING, TypeAlias
 if TYPE_CHECKING:
     from kiro_crew.option_marker_scan import MarkerRun
 
+# The empty file that marks ``skills/<app>/<skill>`` as a copy app registration made
+# because the data home's filesystem holds no symlinks (``apps/bridges_skills.py``).
+# Such a copy is the app's skill, replaced at every start, never one the user wrote.
+APP_SKILL_COPY_MARKER = ".app-skill-copy"
+
 # Positive-identity marker injected into the environment of every subprocess
 # tree KiroCrew spawns (the ACP provider, MCP probes, gateway pool backends).
 # Children inherit the environment, so marking the provider process

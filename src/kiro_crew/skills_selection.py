@@ -21,6 +21,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Callable
 
+from kiro_crew import constants
 from kiro_crew.config import live
 from kiro_crew.deploy import _SKILLS_DIR as _DEPLOY_SKILLS_DIR
 from kiro_crew.project_scope import project_scope_satisfied
@@ -338,7 +339,8 @@ def _is_user_authored(self, s: dict) -> bool:
     Shipped means a packaged built-in (by key, or by the provenance marker
     the builtin sync writes into every copy it installs — which also covers
     a retired built-in still on disk), a skill an app registered (its file
-    resolves into a provider root), or an edition-contributed root. Anything
+    resolves into a provider root, or its folder carries the marker of a copy
+    made where links are refused), or an edition-contributed root. Anything
     else — a skill the user created in the skills dir, a ``skills.extra_paths``
     root, a trusted project's ``.kiro/skills``, an agent's ``skill://``
     mapping — is the user's.
@@ -368,7 +370,11 @@ def _is_user_authored(self, s: dict) -> bool:
     if str(s["key"]) in _packaged_skill_names():
         return False
     path = str(s["path"])
-    if os.path.lexists(os.path.join(os.path.dirname(path), _PROVENANCE_MARKER)):
+    folder = os.path.dirname(path)
+    if any(
+        os.path.lexists(os.path.join(folder, marker))
+        for marker in (_PROVENANCE_MARKER, constants.APP_SKILL_COPY_MARKER)
+    ):
         return False
     fingerprint = str(s.get("fingerprint") or "")
     token = (path, fingerprint)
