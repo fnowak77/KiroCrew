@@ -84,7 +84,7 @@ def _dashboard_restart(close: _HeldClose, monkeypatch) -> Awaitable[object]:
 def _slack_restart(close: _HeldClose, monkeypatch) -> Awaitable[object]:
     monkeypatch.setattr(events, "is_owner", lambda _caller: True)
     monkeypatch.setattr(events, "sel", lambda: MagicMock())
-    monkeypatch.setenv("INVOCATION_ID", "restart-test")
+    monkeypatch.setenv("KIROCREW_SERVICE_MANAGED", "1")
     monkeypatch.setattr("kiro_crew.cli.drain_log_queue_before_hard_exit", AsyncMock())
     monkeypatch.setattr(platform_compat, "hard_exit", close.end("exit"))
     state = close.state()
