@@ -50,6 +50,10 @@ from kiro_crew.mcp_gateway.backend_wire import (
 )
 from kiro_crew.mcp_gateway.tool_surface import ToolSurface, project_tool_surface
 
+# JSON-RPC "request cancelled" (LSP's code), the one the engine answers its own
+# cancelled calls with.
+_JSONRPC_REQUEST_CANCELLED = -32800
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -767,6 +771,19 @@ async def _reply_locally(
     await self._deliver_to_stub(stub_uuid, reply)
 
 
+async def _answer_cancelled(backend: Backend, stub_uuid: str, pending: _PendingRequest) -> None:
+    """Mark *pending* cancelled and answer its stub once with a cancelled error."""
+    pending.cancelled = True
+    if pending.answered:
+        return
+    pending.answered = True
+    await backend._reply_locally(
+        stub_uuid,
+        pending.original_id,
+        error={"code": _JSONRPC_REQUEST_CANCELLED, "message": "Request cancelled"},
+    )
+
+
 async def cancel_in_flight_for_stub(self: Backend, stub_uuid: str) -> list[str]:
     """Send MCP ``notifications/cancelled`` for every in-flight request
     owned by ``stub_uuid``. Returns the list of cancelled forward-ids.
@@ -786,7 +803,10 @@ async def cancel_in_flight_for_stub(self: Backend, stub_uuid: str) -> list[str]:
         if not self.is_alive:
             break
         if _scope_hooks.cancel_gated(self, fid):
-            continue  # not written yet: the server never saw it
+            # Not written yet: the server never saw it, so no cancel goes
+            # upstream, but its caller is still owed an answer.
+            await _answer_cancelled(self, stub_uuid, pending)
+            continue
         cancel_notification = {
             "jsonrpc": "2.0",
             "method": "notifications/cancelled",
@@ -801,6 +821,14 @@ async def cancel_in_flight_for_stub(self: Backend, stub_uuid: str) -> list[str]:
         except (BrokenPipeError, ConnectionResetError, OSError):
             # Backend already dead — no point sending more
             break
+        if pending.method in (_RESOURCES_SUBSCRIBE_METHOD, _RESOURCES_UNSUBSCRIBE_METHOD):
+            continue  # the server's verdict settles the shared lease tables
+        # As ``forward_from_stub`` marks a stub-sent cancel: the server answers
+        # a cancelled call with no response, so a marked entry is not aged into
+        # the wedge ceiling. An abort can reach a stub that stays attached (a
+        # shared runtime), so its caller is answered here or it waits forever.
+        if self._pending_requests.get(fid) is pending:
+            await _answer_cancelled(self, stub_uuid, pending)
     if cancelled_ids:
         logger.info(
             "backend pid=%s: sent %d cancel notifications for stub=%s [ids: %s]",
