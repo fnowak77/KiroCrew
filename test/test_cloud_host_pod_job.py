@@ -150,6 +150,17 @@ def test_start_never_starts_the_unit_without_lingering(host) -> None:
     assert not host.ran("systemd-run")
 
 
+def test_the_transient_job_receives_its_attachment_controls(host, monkeypatch) -> None:
+    monkeypatch.setenv(job_mod.job_env.CONFINE_ENV, "1")
+    monkeypatch.setenv(job_mod.SUDO_ENV, "no")
+    job_mod.systemd_run("example", 30, ["run"])
+    (argv,) = [args for args in host.calls if args[0] == "systemd-run"]
+    child_env = dict(
+        arg[len("--setenv=") :].split("=", 1) for arg in argv if arg.startswith("--setenv=")
+    )
+    assert child_env == {"PATH": job_mod.env()["PATH"], "KCHP_CONFINE": "1", "KCHP_SUDO": "no"}
+
+
 def _unit(
     host: _Commands,
     active: str,
@@ -357,6 +368,38 @@ def test_the_answer_line_fits_what_a_run_command_keeps(capsys) -> None:
     assert len(line) <= job_mod.OUTPUT_BUDGET + len(job_mod.MARK)
     payload = json.loads(line[len(job_mod.MARK) :])
     assert payload["job_log"].endswith("END")
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "reclaimed"])
+def test_down_resets_both_units_and_removes_the_worktree_and_state(host, outcome) -> None:
+    job_mod.write_state(POD, phase="up")
+    tree = Path(job_mod.ROOT) / "wt" / POD
+    tree.mkdir(parents=True)
+    host.on((job_mod.pod_bin(POD), "pod", "down"), (0, json.dumps({"outcome": outcome}), ""))
+    assert job_mod.down(POD)["outcome"] == outcome
+    for each in ("kchp-" + POD, "kchp-" + POD + "-token"):
+        assert host.ran("systemctl", "--user", "reset-failed", each)
+    assert not tree.exists() and not Path(job_mod.pod_dir(POD)).exists()
+
+
+@pytest.mark.parametrize(
+    ("rc", "document"),
+    [
+        (1, {"outcome": "failed", "error": "stop refused"}),
+        (1, {"outcome": "stopped"}),
+        (0, {"outcome": "handed_over"}),
+        (0, {}),
+    ],
+)
+def test_unconfirmed_down_preserves_the_worktree_and_state(host, rc, document) -> None:
+    job_mod.write_state(POD, phase="up")
+    tree = Path(job_mod.ROOT) / "wt" / POD
+    tree.mkdir(parents=True)
+    host.on((job_mod.pod_bin(POD), "pod", "down"), (rc, json.dumps(document), ""))
+    with pytest.raises(job_mod.JobError) as caught:
+        job_mod.down(POD)
+    assert caught.value.code == "down_failed"
+    assert tree.is_dir() and job_mod.read_state(POD)["phase"] == "up"
 
 
 # ── F4: the pod's token crosses the forward alone ──
@@ -945,3 +988,13 @@ def test_fetch_bases_stays_inside_its_caps(many_missing, monkeypatch) -> None:
     bundle = hb.build(str(m["work"]), m["head"], fetch_bases=True)
     assert bundle.pack == "whole" and bundle.note.startswith("fetch_bases not fetched:")
     assert "is over the 3" in bundle.note
+
+
+def test_a_key_wait_just_past_its_deadline_is_left_to_the_workers_cleanup(host) -> None:
+    job_mod.write_state(POD, phase="key_wait")
+    state = job_mod.read_state(POD)
+    state["phase_at"] = time.time() - job_mod.PHASE_SECS["key_wait"] - 5
+    job_mod.write_json(os.path.join(job_mod.pod_dir(POD), "state.json"), state)
+    _unit(host, "active")
+    assert job_mod.status(POD)["phase"] == "key_wait"
+    assert not host.ran("systemctl", "--user", "stop")

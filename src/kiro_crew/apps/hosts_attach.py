@@ -6,12 +6,13 @@ is a ``LaunchJob`` on the attach lane (``cloud/attach_engine.py``): ``launched_b
 app it was attached for, ``profile`` the destination, and ``attach`` the port, the remote
 user, the owner's acknowledgement, the app whose page asked, and the last preflight.
 
-Detaching never deletes, stops or changes the machine. It closes every forward, runs
-``down`` for each pod this product started there, ends the shared ssh connection and
-marks the record removed. It leaves ``~/kirocrew-host-pods`` on the host (the job, the
+Detaching never deletes, stops or changes the machine. It closes every forward, takes the
+pods' Kiro API key off the host when it may hold one (``host_pods_key.remove_on``, before
+anything else), runs ``down`` for each pod this product started there, ends the shared
+ssh connection and marks the record removed. It leaves ``~/kirocrew-host-pods`` on the host (the job, the
 shared clone and any pod folder a failed ``down`` left) unless the owner also asks to
-clean, which deletes that folder alone, only after every ``down`` succeeded, and never
-through a symlink.
+clean, which deletes that folder only after every ``down`` succeeded and no other
+attachment shares the SSH account, and never through a symlink.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import time
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 from kiro_crew.cloud import attach_engine as ae
 from kiro_crew.constants import (
@@ -28,6 +29,8 @@ from kiro_crew.constants import (
     node_version_meets_floor,
     parse_node_version,
 )
+
+_T = TypeVar("_T")
 
 #: Refused: the app already has ``app_hosts.max_attached_per_app`` attached hosts.
 ATTACH_LIMIT_REACHED = "attach_limit_reached"
@@ -39,6 +42,14 @@ ATTACHED_FOR_ANOTHER_APP = "attached_for_another_app"
 DOWN_WAIT_SECS = 300
 #: The pods folder an attached host keeps until the owner cleans it.
 PODS_FOLDER = "~/kirocrew-host-pods"
+#: The sentence a detach adds when it took the pods' key off the host.
+KEY_REMOVED = "The pods' Kiro API key was removed from it."
+#: The sentence a detach adds when the pods' key could not be taken off the host.
+KEY_LEFT = (
+    "The pods' Kiro API key may still be on the host, in "
+    + PODS_FOLDER
+    + "/crew/.env: delete that file there."
+)
 
 
 class AttachRefused(Exception):
@@ -207,7 +218,61 @@ def preflight_facts(preflight: dict) -> dict:
     return facts
 
 
-def _left_behind(cleaned: bool, left: list[str], made: bool = True) -> str:
+def _shares_folder(job: Any, other: Any) -> bool:
+    """Compare resolved accounts, not aliases. An unrecorded config port may match."""
+    first, second = job.attach, other.attach
+    port = first.get("resolved_port") or ae.attach_port(job)
+    other_port = second.get("resolved_port") or ae.attach_port(other)
+    return (
+        other.id != job.id
+        and first.get("user") == second.get("user")
+        and str(first.get("hostname") or "").lower() == str(second.get("hostname") or "").lower()
+        and (not port or not other_port or port == other_port)
+    )
+
+
+async def _clean_folder(state: Any, job: Any, transport: Any) -> tuple[bool, str]:
+    """Return whether the folder was cleaned and, if it was kept for another host, why."""
+    from kiro_crew.cloud import host_pod_scripts as hps
+    from kiro_crew.cloud import host_pod_transport as tr
+    from kiro_crew.dashboard.chat_utils_awaits import drained_to_thread
+
+    hc = _hc()
+    store = await hc._astore(state)
+    # An attach cannot claim this folder between the check and the remote clean.
+    async with hc._launch_lock(state):
+        jobs, unreadable = await asyncio.to_thread(store.snapshot)
+        if unreadable:
+            return False, f"{PODS_FOLDER} stays on the host: {UNREADABLE_TEXT}"
+        if any(_shares_folder(job, other) for other in attached_jobs(jobs)):
+            return False, f"{PODS_FOLDER} stays on the host because another attachment uses it."
+        try:
+            result = await drained_to_thread(
+                tr.bounded,
+                lambda: transport.run(hps.CLEAN_SCRIPT, timeout_secs=120),
+                120 + tr.RUN_GRACE_SECS,
+                "clean the host pods folder",
+            )
+            return (tr.parse_result(result.stdout) or {}).get("ok") is True, ""
+        except Exception:  # noqa: BLE001 - the detach stands; the answer says not cleaned
+            return False, ""
+
+
+def _left_behind(
+    cleaned: bool,
+    left: list[str],
+    made: bool = True,
+    key_left: bool = False,
+    key_removed: bool = False,
+    clean_note: str = "",
+) -> str:
+    said = clean_note or _left_behind_pods(cleaned, left, made)
+    if key_left and not cleaned:
+        return f"{said} {KEY_LEFT}"
+    return f"{said} {KEY_REMOVED}" if key_removed and not cleaned else said
+
+
+def _left_behind_pods(cleaned: bool, left: list[str], made: bool) -> str:
     if not made and not left:
         return NOTHING_MADE
     if left:
@@ -227,27 +292,39 @@ async def detach(state: Any, job: Any, *, clean: bool = False) -> tuple[Any, dic
     Never deletes, stops or changes the machine itself. A host that cannot be reached is
     still forgotten; the answer says what may still run there.
     """
+    from kiro_crew.apps import host_pods_key as hpk
     from kiro_crew.apps.host_pods_sdk import close_job_forwards
-    from kiro_crew.apps.hosts_sdk import _mark_removed
-    from kiro_crew.cloud import host_pod_scripts as hps
+    from kiro_crew.apps.hosts_sdk import _mark_removed, _mark_requested
     from kiro_crew.cloud import host_pod_transport as tr
 
+    # The same launch lock admits pod reservations. Its fresh record includes earlier ones.
+    fresh = await _mark_requested(state, job)
     await close_job_forwards(state, job.id)
-    if job.removed_at:
-        return job, {
+    hpk.stop_deliveries(state, job.id)
+    if fresh is None or fresh.removed_at:
+        return fresh or job, {
             "detached": True,
             "pods_stopped": [],
             "pods_left": [],
             "cleaned": False,
+            "key_left": False,
             "left_behind": _left_behind(False, []),
         }
+    job = fresh
     made = folder_made(job)
     transport = ae.engine_for_job(job).pod_transport(
         instance_id="", tag="", profile=job.profile, region=""
     )
+    # Every detach takes the key off first, whatever else fails after.
+    held = hpk.may_hold_key(job)
+    key_error = await hpk.remove_on(state, job) if made or held else ""
+    key_left = bool(key_error)
+    different_recipient = key_error.startswith(hpk.RECIPIENT_CHANGED + ":")
+    if clean and not (made or held):
+        different_recipient = not await asyncio.to_thread(hpk.recipient_matches, job)
     stopped: list[str] = []
     left: list[str] = []
-    reachable = True
+    reachable = not different_recipient
     for name in builtins.list(job.app_pods):
         if not reachable:
             left.append(name)
@@ -260,26 +337,22 @@ async def detach(state: Any, job: Any, *, clean: bool = False) -> tuple[Any, dic
         except Exception:  # noqa: BLE001 - an unreachable host is still forgotten
             left.append(name)
             reachable = False
-    cleaned = False
+    cleaned, clean_note = False, ""
     if clean and not left and reachable:
-        try:
-            result = await asyncio.to_thread(
-                tr.bounded,
-                lambda: transport.run(hps.CLEAN_SCRIPT, timeout_secs=120),
-                120 + tr.RUN_GRACE_SECS,
-                "clean the host pods folder",
-            )
-            cleaned = (tr.parse_result(result.stdout) or {}).get("ok") is True
-        except Exception:  # noqa: BLE001 - the detach stands; the answer says not cleaned
-            cleaned = False
-    await asyncio.to_thread(transport.close_shared)
+        cleaned, clean_note = await _clean_folder(state, job, transport)
+    if not different_recipient:
+        await asyncio.to_thread(transport.close_shared)
     updated = await _mark_removed(state, job)
+    left_behind = _left_behind(cleaned, left, made, key_left, held and not key_left, clean_note)
+    if different_recipient:
+        left_behind = f"{hpk.RECIPIENT_NOTE} {left_behind}"
     return updated, {
         "detached": True,
         "pods_stopped": stopped,
         "pods_left": left,
         "cleaned": cleaned,
-        "left_behind": _left_behind(cleaned, left, made),
+        "key_left": key_left and not cleaned,
+        "left_behind": left_behind,
     }
 
 
@@ -376,22 +449,58 @@ def _refused_preflight(code: str, sentence: str, missing_command: str = "") -> d
     }
 
 
-async def preflight(job: Any) -> dict:
+#: A call refused because the host's detach has started; nothing ran on it.
+BEING_DETACHED = "host_being_detached"
+BEING_DETACHED_NOTE = "The host is being detached; nothing ran on it."
+
+
+async def on_attached(state: Any, job: Any, body: Callable[[Any], Awaitable[_T]]) -> Optional[_T]:
+    """``await body(fresh record)`` as a call to attached host *job*, or ``None`` once its
+    detach has started.
+
+    Admitted like a pod verb (``host_pods_sdk.admit_attached_call``), in a task of its own,
+    before the removal mark is read again, so a detach waits for it before it cleans.
+    """
+    from kiro_crew.apps import host_pods_sdk as pods
+
+    async def admitted() -> Optional[_T]:
+        pods.admit_attached_call(state, job.id)
+        store = await _hc()._astore(state)
+        fresh = await asyncio.to_thread(store.get, job.id)
+        if fresh is None or fresh.removed_at or fresh.removal_requested_at:
+            return None
+        return await body(fresh)
+
+    return await asyncio.ensure_future(admitted())
+
+
+async def preflight(state: Any, job: Any) -> dict:
+    """The :func:`probe` of attached host *job*, admitted (:func:`on_attached`)."""
+    answer = await on_attached(state, job, probe)
+    return answer if answer is not None else _refused_preflight(BEING_DETACHED, BEING_DETACHED_NOTE)
+
+
+async def probe(job: Any) -> dict:
     """One run on attached host *job*: what it has for pods, and which pod driver it uses.
 
-    Never raises: a host that cannot be reached, or that lacks a POSIX shell, reads
-    ``ok: false`` with a code and one sentence.
+    Sent only while the owner's SSH destination still names the attached account
+    (``host_pods_sdk.AttachedTransport``). Never raises: a host that cannot be reached, or
+    that lacks a POSIX shell, or whose destination changed, reads ``ok: false`` with a
+    code and one sentence. Callers run it through :func:`on_attached`.
     """
+    from kiro_crew.apps import host_pods_key as hpk
+    from kiro_crew.apps import host_pods_sdk as pods
     from kiro_crew.cloud import ec2
     from kiro_crew.cloud import host_pod_scripts as hps
     from kiro_crew.cloud import host_pod_transport as tr
     from kiro_crew.cloud.ssh_pod_transport import SENTENCES
     from kiro_crew.platform.interfaces_pods import PodTransportError
 
-    transport = ae.engine_for_job(job).pod_transport(
+    lane = ae.engine_for_job(job).pod_transport(
         instance_id="", tag="", profile=job.profile, region=""
     )
-    text = hps.script("probe", ec2.PUBLIC_REPO_URL)
+    transport = pods.AttachedTransport(job, lane)
+    text = hps.script("probe", ec2.PUBLIC_REPO_URL, files=hps.ATTACHED_JOB_FILES)
     try:
         result = await asyncio.to_thread(
             tr.bounded,
@@ -399,6 +508,8 @@ async def preflight(job: Any) -> dict:
             PREFLIGHT_SECS + tr.RUN_GRACE_SECS,
             "run the preflight",
         )
+    except pods.RecipientChanged:
+        return _refused_preflight(hpk.RECIPIENT_CHANGED, hpk.RECIPIENT_NOTE)
     except tr.TransportTimedOut:
         return _refused_preflight("transport_timed_out", "The host did not answer in time.")
     except PodTransportError as exc:
@@ -434,6 +545,7 @@ __all__ = [
     "ALREADY_ATTACHED",
     "ATTACHED_FOR_ANOTHER_APP",
     "ATTACH_LIMIT_REACHED",
+    "BEING_DETACHED",
     "PODS_FOLDER",
     "AttachRefused",
     "attached_jobs",
@@ -442,6 +554,9 @@ __all__ = [
     "detach",
     "find",
     "folder_made",
+    "on_attached",
+    "preflight",
+    "probe",
     "preflight_facts",
     "update_facts",
 ]
