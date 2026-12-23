@@ -1578,7 +1578,7 @@ Decision: [2026-12-20](../../decisions/2026-12-20-an-app-with-a-hosts-grant-laun
   asking its lane (`hosts_sdk.tearing_down`; one runs at a time per host, and a second
   caller waits for it and answers with its outcome, its failure included), it answers `409
   launch_job_kept` with `forget_allowed_at` when there is one. It is the only way to forget a record:
-  `DELETE /api/cloud/launch/{id}` removes only one that `left_nothing`, and its `409
+  `DELETE /api/cloud/launch/{id}` removes only an owner's launch that `left_nothing`, and its `409
   launch_job_kept` carries the same `forget_allowed_at`. The route has its own path so an
   app's page can declare `/api/cloud/launch/*/forget` in `permissions.api` and offer the
   owner the button without declaring the launch, cancel or delete routes; the page calls

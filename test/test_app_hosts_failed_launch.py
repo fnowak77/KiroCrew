@@ -300,6 +300,54 @@ def test_the_owner_may_forget_only_after_the_give_up_window(
     assert [a[0][:2] for a in audited][-1] == ("launch_forget", "success")
 
 
+def test_closing_the_card_of_an_apps_failed_launch_keeps_the_record_the_app_reads(
+    granted, rows, limits, state, monkeypatch  # noqa: F811
+) -> None:
+    class _NoPreflight(_Engine):
+        def preflight(self, profile: str, region: str) -> None:
+            raise aws.AWSError("no")
+
+    monkeypatch.setattr(hc.sys, "platform", "linux")
+    state.cloud_launch_engine = _NoPreflight()
+    job_id = _run(_launch(state))["job_id"]
+    job = state.cloud_launch_store.get(job_id)
+    assert job.left_nothing is True and job.launched_by == APP
+    kept = _owner_call(state, job_id, "")
+    assert kept.status == 409 and json.loads(kept.body)["code"] == "launch_job_kept"
+    assert _run(_sdk(state).status(job_id))["error"]
+    # The owner's own launch with the same outcome still goes with its card.
+    job.launched_by = ""
+    state.cloud_launch_store.save(job)
+    assert _owner_call(state, job_id, "").status == 200
+    assert state.cloud_launch_store.get(job_id) is None
+
+
+def test_a_removed_host_is_offered_no_sign_in(
+    granted, rows, limits, state, monkeypatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(hc.sys, "platform", "linux")
+    job_id = _run(_launch(state))["job_id"]
+    job = state.cloud_launch_store.get(job_id)
+    job.status, job.instance_id, job.signin_detected = lj.DONE, "i-0abc123456789def0", False
+    job.step(lj.STEP_CONNECT).state = lj.STEP_DONE
+    assert hc._unsigned_crew_may_be_reprobed(job) is True
+    job.removed_at = time.time()
+    state.cloud_launch_store.save(job)
+    assert hc._unsigned_crew_may_be_reprobed(job) is False
+    application = web.Application()
+    application["state"] = state
+    request = make_mocked_request(
+        "POST",
+        f"/api/cloud/launch/{job_id}/signin/restart",
+        app=application,
+        match_info={"id": job_id},
+    )
+    request["user"], request["app"] = "owner-1", ""
+    answer = _run(hc.api_cloud_launch_signin_restart(request))
+    assert answer.status == 409 and json.loads(answer.body)["code"] == "launch_crew_removed"
+    assert state.cloud_launch_store.get(job_id).status == lj.DONE
+
+
 def test_a_record_with_no_failed_removal_cannot_be_forgotten(
     granted, rows, limits, state  # noqa: F811
 ):  # noqa: F811
